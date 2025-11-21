@@ -1,0 +1,70 @@
+---
+- name: Установить зависимости для Docker
+  apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+      - git
+    state: present
+    update_cache: true
+
+- name: Установить python3-pip
+  apt:
+    name: python3-pip
+    state: present
+    update_cache: true
+
+- name: Добавить GPG ключ Docker
+  ansible.builtin.shell: |
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    chmod a+r /etc/apt/keyrings/docker.gpg
+  args:
+    creates: /etc/apt/keyrings/docker.gpg
+
+- name: Добавить репозиторий Docker
+  copy:
+    dest: /etc/apt/sources.list.d/docker.list
+    content: |
+      deb [arch={{ ansible_architecture | default("amd64") }} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu {{ ansible_lsb.codename }} stable
+
+- name: Установить Docker CE и compose plugin
+  apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Включить и запустить службу Docker
+  systemd:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Настроить Docker insecure-registries для локального GitLab Registry
+  copy:
+    dest: /etc/docker/daemon.json
+    mode: '0644'
+    content: |
+      {
+        "insecure-registries": [
+          "{{ ansible_default_ipv4.address }}:5050",
+          "127.0.0.1:5050",
+          "localhost:5050"
+        ]
+      }
+  register: docker_daemon_json
+
+- name: Перезапустить Docker если конфиг изменился
+  systemd:
+    name: docker
+    state: restarted
+  when: docker_daemon_json is changed
+
+

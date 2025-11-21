@@ -1,0 +1,440 @@
+---
+- name: Установить jq (для парсинга JSON)
+  apt:
+    name: jq
+    state: present
+    update_cache: true
+
+- name: Определить имя контейнера GitLab
+  set_fact:
+    gitlab_container: "{{ compose_project_name }}-gitlab-1"
+
+- name: Запустить gitlab-ctl reconfigure (первичная настройка, может занять несколько минут)
+  shell: |
+    set -e
+    docker exec -i {{ gitlab_container }} bash -lc "gitlab-ctl reconfigure"
+  args:
+    executable: /bin/bash
+
+- name: Проверить здоровье GitLab (/-/health)
+  shell: |
+    curl -s -o /dev/null -w "%{http_code}" http://localhost:8929/-/health
+  register: gitlab_health_probe
+  changed_when: false
+  failed_when: false
+  args:
+    executable: /bin/bash
+
+- name: "Самовосстановление: остановить registry/postgresql и очистить lock"
+  shell: |
+    docker exec -i {{ gitlab_container }} bash -lc '
+      gitlab-ctl stop registry || true
+      gitlab-ctl stop postgresql || true
+      pkill -f "registry serve" || true
+      rm -f /var/opt/gitlab/postgresql/.s.PGSQL.5432.lock || true
+    '
+  when: gitlab_health_probe.stdout | default("") != "200"
+  changed_when: true
+  failed_when: false
+  args:
+    executable: /bin/bash
+
+- name: "Самовосстановление: reconfigure и restart"
+  shell: |
+    docker exec -i {{ gitlab_container }} bash -lc 'gitlab-ctl reconfigure && gitlab-ctl restart'
+  when: gitlab_health_probe.stdout | default("") != "200"
+  register: gitlab_selfheal_restart
+  retries: 5
+  delay: 10
+  until: gitlab_selfheal_restart.rc == 0
+  changed_when: true
+  failed_when: false
+  args:
+    executable: /bin/bash
+
+- name: Дождаться появления файла конфигурации rails (/opt/gitlab/etc/gitlab-rails-rc)
+  shell: |
+    docker exec -i {{ gitlab_container }} bash -lc "test -f /opt/gitlab/etc/gitlab-rails-rc"
+  register: rails_rc
+  retries: 30
+  delay: 10
+  until: rails_rc.rc == 0
+  changed_when: false
+  args:
+    executable: /bin/bash
+
+- name: Дождаться готовности GitLab HTTP health
+  shell: |
+    docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' {{ gitlab_container }} | grep -q healthy
+  register: gitlab_health
+  retries: 60
+  delay: 5
+  until: gitlab_health.rc == 0
+  changed_when: false
+  args:
+    executable: /bin/bash
+
+- name: Установить пароль root в GitLab (идемпотентно)
+  shell: |
+    set -euo pipefail
+    docker exec -i {{ gitlab_container }} bash -lc "gitlab-rails runner - <<'RUBY'
+    u = User.find_by_username('root') || User.admins.first
+    raise 'Root/admin user not found' unless u
+    desired = 'Minion123!'
+    if u.valid_password?(desired)
+      puts 'Password already set'
+    else
+      u.password = desired
+      u.password_confirmation = desired
+      u.save!
+      puts 'Password updated'
+    end
+    RUBY
+    "
+  args:
+    executable: /bin/bash
+  register: set_root_pass
+  retries: 30
+  delay: 10
+  until: set_root_pass.rc == 0
+  changed_when: "'updated' in (set_root_pass.stdout | default(''))"
+
+- name: Установить имя контейнера GitLab (по умолчанию, если не задан)
+  set_fact:
+    gitlab_container: "{{ gitlab_container | default(compose_project_name ~ '-gitlab-1') }}"
+
+- name: Создать группу и проекты в GitLab через gitlab-rails runner
+  shell: |
+    set -euo pipefail
+    docker exec -i {{ gitlab_container }} bash -lc "gitlab-rails runner -" <<'RUBY'
+    user = User.find_by_username('root') || User.admins.first
+    raise "Root/admin user not found" unless user
+
+    group_path = 'minion-bank'
+    group_name = 'minion-bank'
+
+    group = Group.find_by_full_path(group_path)
+    unless group
+      result = Groups::CreateService.new(user, {
+        path: group_path,
+        name: group_name,
+        visibility_level: Gitlab::VisibilityLevel::PUBLIC
+      }).execute
+      if result.is_a?(Hash)
+        group = result[:group]
+      else
+        group = result
+      end
+      raise "Failed to create group: #{group.errors.full_messages.join(", ")}" if group.nil? || group.errors&.any?
+    end
+
+    projects = %w[infrastructure application leverage macroprudentialpolicy decision]
+    projects.each do |name|
+      full_path = "#{group_path}/#{name}"
+      next if Project.find_by_full_path(full_path)
+      params = {
+        name: name,
+        path: name,
+        namespace_id: group.id,
+        visibility_level: Gitlab::VisibilityLevel::PUBLIC
+      }
+      project = Projects::CreateService.new(user, params).execute
+      if project.respond_to?(:errors) && project.errors.any?
+        raise "Failed to create project #{name}: #{project.errors.full_messages.join(", ")}"
+      end
+    end
+    RUBY
+  args:
+    executable: /bin/bash
+
+- name: Создать/получить PAT токен root и вернуть его
+  shell: |
+    set -euo pipefail
+    docker exec -i {{ gitlab_container }} bash -lc "gitlab-rails runner -" <<'RUBY'
+    user = User.find_by_username('root')
+    name = 'automation-token'
+    token = user.personal_access_tokens.find_by(name: name)
+    if token.nil?
+      token = user.personal_access_tokens.create!(
+        name: name,
+        scopes: [:api, :read_api, :read_repository, :write_repository],
+        expires_at: Date.today + 365
+      )
+      raw = SecureRandom.hex(32)
+      token.set_token(raw)
+      token.save!
+      puts raw
+    else
+      # Нельзя прочитать исходный токен, поэтому создаём новый
+      token.revoke!
+      token = user.personal_access_tokens.create!(
+        name: name,
+        scopes: [:api, :read_api, :read_repository, :write_repository],
+        expires_at: Date.today + 365
+      )
+      raw = SecureRandom.hex(32)
+      token.set_token(raw)
+      token.save!
+      puts raw
+    end
+    RUBY
+  args:
+    executable: /bin/bash
+  register: gitlab_pat_raw
+  changed_when: true
+
+- name: Создать/получить auth token instance-runner (local-runner) через gitlab-rails
+  shell: |
+    set -euo pipefail
+    docker exec -i {{ gitlab_container }} bash -lc "gitlab-rails runner -" <<'RUBY'
+    runner = Ci::Runner.find_by(description: 'local-runner')
+    unless runner
+      runner = Ci::Runner.new(
+        runner_type: :instance_type,
+        description: 'local-runner',
+        run_untagged: true,
+        locked: false,
+        access_level: :not_protected
+      )
+      runner.tag_list = ['docker']
+      runner.save!
+    end
+    # Ensure tags and flags are up to date
+    changed = false
+    desired_tags = ['docker']
+    if runner.tag_list.sort != desired_tags.sort
+      runner.tag_list = desired_tags
+      changed = true
+    end
+    if runner.run_untagged != true || runner.locked != false
+      runner.run_untagged = true
+      runner.locked = false
+      changed = true
+    end
+    runner.save! if changed
+    puts runner.token
+    RUBY
+  args:
+    executable: /bin/bash
+  register: gitlab_runner_token_raw
+  changed_when: false
+
+- name: Сохранить token раннера
+  set_fact:
+    gitlab_runner_auth_token: "{{ gitlab_runner_token_raw.stdout | trim }}"
+
+- name: Сохранить PAT токен в переменную
+  set_fact:
+    gitlab_pat: "{{ gitlab_pat_raw.stdout | trim }}"
+
+- name: Поднять контейнер gitlab-runner
+  community.docker.docker_container:
+    name: gitlab-runner
+    image: gitlab/gitlab-runner:alpine
+    restart_policy: unless-stopped
+    volumes:
+      - /srv/gitlab-runner/config:/etc/gitlab-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+    state: started
+
+- name: Прописать NO_PROXY/HTTP(S)_PROXY для раннера (чтобы не проксировать gitlab и registry)
+  blockinfile:
+    path: /srv/gitlab-runner/config/config.toml
+    create: yes
+    insertafter: '^\[\[runners\]\]'
+    marker: "# {mark} ANSIBLE MANAGED RUNNER ENV"
+    block: |
+      environment = [
+        "NO_PROXY=127.0.0.1,localhost,::1,{{ ansible_default_ipv4.address }},{{ ansible_default_ipv4.address }}:8929,{{ ansible_default_ipv4.address }}:5050,gitlab,gitlab:8929,gitlab:5050,postgres,postgres:5432,kafka,kafka:9092,zookeeper,zookeeper:2181,vault,vault:8200,kafka-ui",
+        "no_proxy=127.0.0.1,localhost,::1,{{ ansible_default_ipv4.address }},{{ ansible_default_ipv4.address }}:8929,{{ ansible_default_ipv4.address }}:5050,gitlab,gitlab:8929,gitlab:5050,postgres,postgres:5432,kafka,kafka:9092,zookeeper,zookeeper:2181,vault,vault:8200,kafka-ui",
+        "DOCKER_TLS_CERTDIR="
+      ]
+
+- name: Перезапустить gitlab-runner после обновления config.toml
+  community.docker.docker_container:
+    name: gitlab-runner
+    image: gitlab/gitlab-runner:alpine
+    state: started
+    restart: true
+    restart_policy: unless-stopped
+    volumes:
+      - /srv/gitlab-runner/config:/etc/gitlab-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+
+- name: Зарегистрировать gitlab-runner
+  shell: |
+    docker run --rm -v /srv/gitlab-runner/config:/etc/gitlab-runner -v /var/run/docker.sock:/var/run/docker.sock gitlab/gitlab-runner:alpine register \
+      --non-interactive \
+      --url "http://{{ ansible_default_ipv4.address }}:8929" \
+      --token "{{ gitlab_runner_auth_token }}" \
+      --locked="false" \
+      --run-untagged="true" \
+      --tag-list "docker" \
+      --executor "docker" \
+      --docker-image "docker:27.2.0" \
+      --docker-pull-policy "if-not-present" \
+      --description "local-runner" \
+      --docker-volumes "/var/run/docker.sock:/var/run/docker.sock"
+  args:
+    executable: /bin/bash
+  register: runner_register
+  changed_when: "'Runner registered successfully' in runner_register.stdout or 'already exists' in runner_register.stdout"
+
+- name: Включить shared runners для всех проектов группы (чтобы проект видел instance runner)
+  shell: |
+    docker exec -i {{ gitlab_container }} bash -lc "gitlab-rails runner - <<'RUBY'
+    Group.find_by_full_path('minion-bank').projects.find_each do |p|
+      unless p.shared_runners_enabled?
+        p.update!(shared_runners_enabled: true)
+      end
+    end
+    puts 'OK'
+    RUBY
+    "
+  args:
+    executable: /bin/bash
+  register: enable_shared_runners
+  changed_when: true
+  failed_when: false
+
+- name: Привести права на workspace перед пушем (на случай запуска шага отдельно)
+  file:
+    path: "{{ workspace_dir }}/{{ item }}"
+    owner: "{{ local_user | default(ansible_env.LOGNAME | default(ansible_user_id)) }}"
+    group: "{{ local_user | default(ansible_env.LOGNAME | default(ansible_user_id)) }}"
+    recurse: true
+  loop:
+    - infrastructure
+    - application
+    - leverage
+    - macroprudentialpolicy
+    - decision
+
+- name: Перезапустить gitlab-runner после регистрации
+  community.docker.docker_container:
+    name: gitlab-runner
+    image: gitlab/gitlab-runner:alpine
+    state: started
+    restart: true
+    restart_policy: unless-stopped
+    volumes:
+      - /srv/gitlab-runner/config:/etc/gitlab-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+
+- name: Git global config (user.name, user.email)
+  shell: |
+    git config --global user.name "Root Auto"
+    git config --global user.email "root@example.local"
+  args:
+    executable: /bin/bash
+
+- name: Определить локального пользователя для работы с workspace
+  set_fact:
+    local_user: >-
+      {{
+        (
+          (lookup('env','SUDO_USER') | default('', true)) | length > 0
+        )
+        | ternary(
+            lookup('env','SUDO_USER'),
+            (ansible_env.LOGNAME | default(ansible_env.USER | default(ansible_user_id)))
+          )
+      }}
+
+- name: Git global config for local user
+  become: true
+  become_user: "{{ local_user | default(ansible_env.LOGNAME | default(ansible_user_id)) }}"
+  shell: |
+    git config --global user.name "Local Auto"
+    git config --global user.email "local@example.local"
+  args:
+    executable: /bin/bash
+
+- name: Отметить локальные каталоги как safe.directory для Git
+  shell: |
+    git config --global --add safe.directory "{{ workspace_dir }}/{{ item }}"
+  loop:
+    - infrastructure
+    - application
+    - leverage
+    - macroprudentialpolicy
+    - decision
+  args:
+    executable: /bin/bash
+
+- name: Инициализировать и запушить репозитории в локальный GitLab
+  vars:
+    projects:
+      - infrastructure
+      - application
+      - leverage
+      - macroprudentialpolicy
+      - decision
+  shell: |
+    set -euo pipefail
+    # Отключить history expansion, чтобы '!' в пароле не ломал строку
+    set +H
+    # Дождаться доступности GitLab (на случай запуска этого шага отдельно)
+    for i in $(seq 1 60); do
+      if curl -sf "http://localhost:8929/-/health" >/dev/null; then
+        break
+      fi
+      echo "Waiting GitLab health... ($i/60)"
+      sleep 2
+    done
+    # Проверка HTTP HEAD конкретного репозитория (может вернуть 404 для пустого, но главное — связь)
+    curl -sS -I "http://localhost:8929/minion-bank/{{ item }}.git" || true
+    cd "{{ workspace_dir }}/{{ item }}"
+    if [ ! -d .git ]; then git init; fi
+    git add -A
+    # Если репозиторий новый — делаем initial commit; если уже существует - коммитим любые изменения
+    if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+      if ! git diff --cached --quiet; then
+        git commit -m "Initial commit"
+      else
+        git commit --allow-empty -m "Initial commit"
+      fi
+    else
+      # Есть HEAD: коммитим, только если есть изменения (в индексе или в рабочем дереве)
+      if ! git diff --cached --quiet || ! git diff --quiet; then
+        git commit -m "Sync from Ansible: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+      fi
+    fi
+    git checkout -B main
+    git remote remove origin 2>/dev/null || true
+    # Для push с хоста используем localhost и URL-кодируем PAT, чтобы спецсимволы не ломали команду
+    git remote add origin "http://root:{{ gitlab_pat | urlencode }}@localhost:8929/minion-bank/{{ item }}.git"
+    # форсируем, чтобы перезаписать автоматически созданный пустой README в GitLab
+    n=0; until [ $n -ge 12 ]; do
+      echo "Pushing {{ item }} (attempt $((n+1))/12)..."
+      # Ограничиваем «зависшие» push через lowSpeed и timeout
+      if timeout 90 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 push -u --force origin main; then
+        break
+      fi
+      n=$((n+1))
+      echo "git push failed, retry $n/12 after delay..."
+      sleep 5
+    done
+    if [ $n -ge 12 ]; then
+      echo "git push failed after retries" >&2
+      exit 1
+    fi
+  loop: "{{ projects }}"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ local_user | default(ansible_env.LOGNAME | default(ansible_user_id)) }}"
+
+- name: Привести права на workspace к локальному пользователю
+  file:
+    path: "{{ workspace_dir }}/{{ item }}"
+    owner: "{{ local_user | default(ansible_env.LOGNAME | default(ansible_user_id)) }}"
+    group: "{{ local_user | default(ansible_env.LOGNAME | default(ansible_user_id)) }}"
+    recurse: true
+  loop:
+    - infrastructure
+    - application
+    - leverage
+    - macroprudentialpolicy
+    - decision
+

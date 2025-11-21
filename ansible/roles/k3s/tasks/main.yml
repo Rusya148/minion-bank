@@ -1,0 +1,281 @@
+---
+- name: Убедиться, что установлен curl
+  apt:
+    name: curl
+    state: present
+    update_cache: true
+
+- name: Скачать инсталлятор k3s с ретраями
+  shell: |
+    set -e
+    if [ -s /tmp/install_k3s.sh ]; then
+      exit 0
+    fi
+    for i in $(seq 1 10); do
+      echo "Attempt $i to download k3s installer..."
+      curl -fsSL --connect-timeout 10 --max-time 60 https://get.k3s.io -o /tmp/install_k3s.sh && chmod 0755 /tmp/install_k3s.sh && exit 0
+      sleep 5
+    done
+    echo "Failed to download k3s installer after retries" >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Определить предпочтительный сетевой интерфейс и IP (не виртуальные)
+  shell: |
+    set -euo pipefail
+    # Попытка №1: взять ip/iface по умолчанию (default route), но только если это 192.168.x.x
+    if ip -4 route get 1.1.1.1 >/dev/null 2>&1; then
+      sel="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++){if($i=="dev"){d=$(i+1)} if($i=="src"){s=$(i+1)}}} END{if(d!=""&&s!=""){print d, s}}')"
+      if echo "$sel" | grep -qE ' 192\.168\.'; then
+        echo "$sel"
+        exit 0
+      fi
+    fi
+    # Сначала соберём список iface/ip, исключая виртуальные
+    tmp="$(mktemp)"
+    ip -4 -o addr show up scope global \
+      | awk '{print $2, $4}' \
+      | while read -r iface cidr; do
+          ip="${cidr%/*}"
+          case "$iface" in
+            lo|docker*|cni*|flannel*|veth*|kube*|virbr*|br-*|tailscale*|wg*|zt*|vboxnet* )
+              continue
+              ;;
+          esac
+          echo "$iface $ip"
+        done > "$tmp"
+    # Предпочтение: 192.168.x.x -> 10.x.x.x -> 172.16-31.x.x
+    sel="$(grep -E ' 192\.168\.' "$tmp" | head -n1 || true)"
+    if [ -z "$sel" ]; then
+      # затем default route (любой приватный), если есть
+      if ip -4 route get 1.1.1.1 >/dev/null 2>&1; then
+        sel="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++){if($i=="dev"){d=$(i+1)} if($i=="src"){s=$(i+1)}}} END{if(d!=""&&s!=""){print d, s}}')"
+      fi
+    fi
+    if [ -z "$sel" ]; then
+      sel="$(grep -E ' 10\.' "$tmp" | head -n1 || true)"
+    fi
+    if [ -z "$sel" ]; then
+      sel="$(grep -E ' 172\.(1[6-9]|2[0-9]|3[01])\.' "$tmp" | head -n1 || true)"
+    fi
+    rm -f "$tmp"
+    [ -n "$sel" ] && echo "$sel" || true
+  args:
+    executable: /bin/bash
+  register: preferred_iface_ip
+  changed_when: false
+
+- name: Установить факты k3s_iface и k3s_ip из авто-детекта
+  set_fact:
+    k3s_iface: "{{ (preferred_iface_ip.stdout.split(' ')[0]) | default(ansible_default_ipv4.interface, true) }}"
+    k3s_ip: "{{ (preferred_iface_ip.stdout.split(' ')[1]) | default(ansible_default_ipv4.address, true) }}"
+
+- name: Создать каталог для конфигурации k3s
+  file:
+    path: /etc/rancher/k3s
+    state: directory
+    mode: '0755'
+
+- name: Сформировать /etc/rancher/k3s/config.yaml (зафиксировать node-ip и интерфейс)
+  copy:
+    dest: /etc/rancher/k3s/config.yaml
+    mode: '0644'
+    content: |
+      write-kubeconfig-mode: "0644"
+      disable:
+        - traefik
+      disable-network-policy: true
+      node-ip: "{{ k3s_ip }}"
+      node-external-ip: "{{ k3s_ip }}"
+      flannel-iface: "{{ k3s_iface }}"
+      kubelet-arg:
+        - "node-ip={{ k3s_ip }}"
+  register: k3s_config_written
+
+- name: Установить k3s (server)
+  shell: |
+    set -euo pipefail
+    # Попытка установки через pipe (обходит noexec на /tmp и битые файлы)
+    for i in $(seq 1 10); do
+      echo "Attempt $i to install k3s..."
+      if timeout 900 bash -lc 'curl -fsSL --connect-timeout 10 --max-time 60 https://get.k3s.io | INSTALL_K3S_EXEC="--write-kubeconfig-mode=644 --disable traefik" sh -'; then
+        exit 0
+      fi
+      sleep 5
+    done
+    echo "Failed to install k3s after retries" >&2
+    exit 1
+  args:
+    executable: /bin/bash
+  changed_when: false
+  environment:
+    http_proxy: "{{ lookup('env', 'http_proxy') | default(omit) }}"
+    https_proxy: "{{ lookup('env', 'https_proxy') | default(omit) }}"
+    no_proxy: "{{ lookup('env', 'no_proxy') | default(omit) }}"
+    HTTP_PROXY: "{{ lookup('env', 'HTTP_PROXY') | default(omit) }}"
+    HTTPS_PROXY: "{{ lookup('env', 'HTTPS_PROXY') | default(omit) }}"
+    NO_PROXY: "{{ lookup('env', 'NO_PROXY') | default(omit) }}"
+
+- name: Дождаться появления kubeconfig
+  stat:
+    path: "{{ kubeconfig_path }}"
+  register: kc
+  retries: 20
+  delay: 5
+  until: kc.stat.exists
+
+- name: Убедиться, что k3s запущен и включен
+  systemd:
+    name: k3s
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Перезапустить k3s для применения config.yaml (если изменился)
+  systemd:
+    name: k3s
+    state: restarted
+  when: k3s_config_written is defined and k3s_config_written.changed
+  register: k3s_restarted_for_config
+
+- name: Привести в порядок env-файл systemd для k3s (убрать конфликтующие переменные)
+  copy:
+    dest: /etc/systemd/system/k3s.service.env
+    mode: '0644'
+    content: |
+      # Only minimal exec flags; configuration comes from /etc/rancher/k3s/config.yaml
+      K3S_EXEC="--write-kubeconfig-mode=644 --disable traefik"
+  register: k3s_env_written
+
+- name: Перечитать конфигурацию systemd (если env изменён)
+  systemd:
+    daemon_reload: true
+  when: k3s_env_written is defined and k3s_env_written.changed
+
+- name: Перезапустить k3s для применения нового env (если изменён)
+  systemd:
+    name: k3s
+    state: restarted
+  when: k3s_env_written is defined and k3s_env_written.changed
+
+- name: Дождаться готовности API /readyz
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get --raw=/readyz >/dev/null 2>&1
+  register: api_readyz
+  retries: 60
+  delay: 5
+  until: api_readyz.rc == 0
+  changed_when: false
+
+- name: Дождаться статуса Ready у всех нод
+  shell: |
+    set -e
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get nodes -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}' | grep -q True
+  register: nodes_ready
+  retries: 60
+  delay: 10
+  until: nodes_ready.rc == 0
+  changed_when: false
+
+
+- name: Разрешить insecure registry для локального GitLab Registry
+  copy:
+    dest: /etc/rancher/k3s/registries.yaml
+    mode: '0644'
+    content: |
+      mirrors:
+        "{{ gitlab_host }}:5050":
+          endpoint:
+            - "http://{{ gitlab_host }}:5050"
+      configs:
+        "{{ gitlab_host }}:5050":
+          tls:
+            insecure_skip_verify: true
+
+- name: Перезапустить k3s для применения registries.yaml
+  systemd:
+    name: k3s
+    state: restarted
+  register: k3s_restarted
+
+- name: Убедиться, что k3s снова активен после рестарта
+  systemd:
+    name: k3s
+    state: started
+    enabled: true
+  register: k3s_active_after_restart
+
+- name: Дождаться готовности API /readyz после рестарта
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get --raw=/readyz >/dev/null 2>&1
+  register: api_readyz_after_restart
+  retries: 60
+  delay: 5
+  until: api_readyz_after_restart.rc == 0
+  changed_when: false
+
+- name: Дождаться статуса Ready у всех нод после рестарта
+  shell: |
+    set -e
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get nodes -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}' | grep -q True
+  register: nodes_ready_after_restart
+  retries: 60
+  delay: 10
+  until: nodes_ready_after_restart.rc == 0
+  changed_when: false
+
+- name: Перезапустить kube-proxy DaemonSet (обновить правила NodePort)
+  shell: |
+    set -e
+    # В k3s kube-proxy может быть не DaemonSet, а static pod.
+    # Пробуем мягко перезапустить DaemonSet; если его нет — не фейлим задачу.
+    if KUBECONFIG="{{ kubeconfig_path }}" kubectl -n kube-system get ds kube-proxy >/dev/null 2>&1; then
+      KUBECONFIG="{{ kubeconfig_path }}" kubectl -n kube-system rollout restart ds/kube-proxy
+      KUBECONFIG="{{ kubeconfig_path }}" kubectl -n kube-system rollout status ds/kube-proxy --timeout=180s
+    else
+      echo "kube-proxy DaemonSet not found; skipping restart (k3s may run it as static pod)"
+    fi
+  args:
+    executable: /bin/bash
+  register: kube_proxy_restarted
+  changed_when: kube_proxy_restarted.rc == 0
+  failed_when: false
+
+- name: Включить br_netfilter и IP forwarding (для корректной работы NodePort)
+  copy:
+    dest: /etc/sysctl.d/99-k8s.conf
+    mode: '0644'
+    content: |
+      net.bridge.bridge-nf-call-iptables = 1
+      net.ipv4.ip_forward = 1
+  register: k8s_sysctl_conf
+
+- name: Загрузить модуль br_netfilter
+  shell: |
+    modprobe br_netfilter || true
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+
+- name: Применить sysctl настройки
+  shell: |
+    sysctl --system >/dev/null
+  args:
+    executable: /bin/bash
+  when: k8s_sysctl_conf is changed
+  changed_when: true
+
+- name: Разрешить NodePort диапазон в UFW (если ufw установлен)
+  shell: |
+    if command -v ufw >/dev/null 2>&1; then
+      ufw allow 30000:32767/tcp || true
+      ufw allow 30080/tcp || true
+    fi
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+

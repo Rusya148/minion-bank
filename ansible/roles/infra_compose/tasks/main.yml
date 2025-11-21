@@ -1,0 +1,132 @@
+---
+- name: Создать базовую директорию
+  file:
+    path: "{{ base_dir }}"
+    state: directory
+    mode: '0755'
+
+- name: Проверить локальный workspace с infrastructure
+  stat:
+    path: "{{ workspace_dir }}/infrastructure"
+  register: infra_ws
+
+- name: Синхронизировать infrastructure из локального workspace
+  shell: |
+    set -euo pipefail
+    mkdir -p "{{ base_dir }}/infrastructure"
+    rsync -a --delete "{{ workspace_dir }}/infrastructure/" "{{ base_dir }}/infrastructure/"
+  args:
+    executable: /bin/bash
+  when: infra_ws.stat.exists | default(false)
+
+- name: Клонировать репозиторий infrastructure (если нет локального workspace)
+  git:
+    repo: "{{ repo_infrastructure }}"
+    dest: "{{ base_dir }}/infrastructure"
+    version: "main"
+    force: yes
+  when: not infra_ws.stat.exists | default(false)
+
+- name: Сгенерировать файл .env с HOST_IP для Kafka advertised listeners
+  shell: |
+    set -euo pipefail
+    HOST_IP="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++){if($i=="src"){print $(i+1); exit}}}')"
+    if [ -z "$HOST_IP" ]; then
+      HOST_IP="{{ ansible_default_ipv4.address }}"
+    fi
+    printf "HOST_IP=%s\n" "$HOST_IP" > "{{ base_dir }}/infrastructure/.env"
+  args:
+    executable: /bin/bash
+
+- name: Поднять инфраструктуру docker-compose (detached)
+  shell: |
+    set -euo pipefail
+    cd "{{ base_dir }}/infrastructure"
+    docker compose -p "{{ compose_project_name }}" -f docker-compose.yml up -d
+  args:
+    executable: /bin/bash
+  register: compose_up
+  changed_when: "'Creating' in compose_up.stdout or 'Recreating' in compose_up.stdout or 'Starting' in compose_up.stdout"
+
+- name: Подождать доступность Postgres
+  wait_for:
+    host: 127.0.0.1
+    port: 5432
+    delay: 2
+    timeout: 60
+
+- name: Определить имя контейнера Kafka
+  set_fact:
+    kafka_container: "{{ compose_project_name }}-kafka-1"
+
+- name: Дождаться запуска контейнера Kafka
+  shell: |
+    docker inspect -f '{{"{{"}} .State.Running {{"}}"}}' {{ kafka_container }} 2>/dev/null || echo false
+  register: kafka_running
+  retries: 60
+  delay: 5
+  until: kafka_running.stdout | trim == "true"
+  changed_when: false
+  args:
+    executable: /bin/bash
+
+- name: Подождать доступность Kafka (TCP 9092 на localhost)
+  wait_for:
+    host: 127.0.0.1
+    port: 9092
+    delay: 2
+    timeout: 300
+
+- name: Проверка Kafka внутри контейнера (мягкая)
+  shell: |
+    docker exec -i {{ kafka_container }} bash -lc 'command -v kafka-broker-api-versions >/dev/null 2>&1 && kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1 || nc -z -w 2 localhost 9092'
+  register: kafka_ready_soft
+  retries: 30
+  delay: 5
+  until: kafka_ready_soft.rc == 0
+  changed_when: false
+  failed_when: false
+  args:
+    executable: /bin/bash
+
+- name: Подождать доступность GitLab (HTTP)
+  wait_for:
+    host: 127.0.0.1
+    port: 8929
+    delay: 5
+    timeout: 600
+
+
+- name: Подождать доступность Vault
+  wait_for:
+    host: 127.0.0.1
+    port: 8200
+    delay: 2
+    timeout: 120
+
+- name: Инициализировать секреты в Vault (KV v2) для приложений
+  shell: |
+    set -euo pipefail
+    VAULT_ADDR="http://127.0.0.1:8200"
+    TOKEN="root"
+    HOST_IP="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++){if($i=="src"){print $(i+1); exit}}}')"
+    if [ -z "$HOST_IP" ]; then HOST_IP="{{ ansible_default_ipv4.address }}"; fi
+    curl -sS -X POST -H "X-Vault-Token: ${TOKEN}" -H "Content-Type: application/json" \
+      --data "{\"data\":{\"POSTGRES_DSN\":\"postgres://app:app@${HOST_IP}:5432/application?sslmode=disable\",\"KAFKA_BROKERS\":\"${HOST_IP}:9092\"}}" \
+      "${VAULT_ADDR}/v1/secret/data/minion-bank/application" >/dev/null
+    curl -sS -X POST -H "X-Vault-Token: ${TOKEN}" -H "Content-Type: application/json" \
+      --data "{\"data\":{\"POSTGRES_DSN\":\"postgres://leverage:leverage@${HOST_IP}:5432/leverage?sslmode=disable\",\"KAFKA_BROKERS\":\"${HOST_IP}:9092\"}}" \
+      "${VAULT_ADDR}/v1/secret/data/minion-bank/leverage" >/dev/null
+    curl -sS -X POST -H "X-Vault-Token: ${TOKEN}" -H "Content-Type: application/json" \
+      --data "{\"data\":{\"POSTGRES_DSN\":\"postgres://macro:m@${HOST_IP}:5432/macro?sslmode=disable\",\"KAFKA_BROKERS\":\"${HOST_IP}:9092\"}}" \
+      "${VAULT_ADDR}/v1/secret/data/minion-bank/macroprudentialpolicy" >/dev/null
+    curl -sS -X POST -H "X-Vault-Token: ${TOKEN}" -H "Content-Type: application/json" \
+      --data "{\"data\":{\"POSTGRES_DSN\":\"postgres://decision:d@${HOST_IP}:5432/decision?sslmode=disable\",\"KAFKA_BROKERS\":\"${HOST_IP}:9092\"}}" \
+      "${VAULT_ADDR}/v1/secret/data/minion-bank/decision" >/dev/null
+  args:
+    executable: /bin/bash
+  register: vault_seed
+  changed_when: false
+  failed_when: false
+
+

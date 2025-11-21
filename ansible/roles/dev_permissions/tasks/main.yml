@@ -1,0 +1,15 @@
+---
+- name: Определить пользователя, которому вернуть права на workspace
+  set_fact:
+    dev_owner: "{{ lookup('env','SUDO_USER') | default(ansible_env.USER, true) }}"
+
+- name: Вернуть владельца на весь workspace (рекурсивно)
+  file:
+    path: "{{ workspace_dir }}"
+    owner: "{{ dev_owner }}"
+    group: "{{ dev_owner }}"
+    state: directory
+    recurse: true
+  tags: [dev_perms]
+
+

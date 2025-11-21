@@ -1,0 +1,47 @@
+---
+- name: Сгенерировать манифест Application
+  template:
+    src: application.yaml.j2
+    dest: /tmp/argocd-application.yaml
+    mode: '0644'
+
+- name: Дождаться готовности API /readyz перед применением Application
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get --raw=/readyz >/dev/null 2>&1
+  args:
+    executable: /bin/bash
+  register: app_api_readyz
+  retries: 60
+  delay: 5
+  until: app_api_readyz.rc == 0
+  changed_when: false
+
+- name: Проверить существование старого Application 'minion-bank'
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" get application minion-bank
+  args:
+    executable: /bin/bash
+  register: old_app_exists
+  changed_when: false
+  failed_when: false
+
+- name: Удалить старый Application 'minion-bank' (если существует)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" delete application minion-bank --ignore-not-found=true
+  args:
+    executable: /bin/bash
+  when: old_app_exists.rc == 0
+  register: delete_old_app
+  changed_when: delete_old_app.rc == 0
+
+- name: Применить Application в ArgoCD namespace
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply --validate=false -n "{{ argocd_namespace }}" -f /tmp/argocd-application.yaml
+  args:
+    executable: /bin/bash
+  register: app_apply
+  retries: 30
+  delay: 5
+  until: app_apply.rc == 0
+
+

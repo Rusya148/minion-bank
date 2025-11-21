@@ -1,0 +1,84 @@
+---
+- hosts: all
+  become: true
+  become_flags: "-E"
+  vars_files:
+    - group_vars/all.yml
+  vars:
+    # Удалять ли namespace Argo CD целиком
+    remove_argocd: false
+    # Останавливать docker-compose с удалением volumes
+    compose_purge_volumes: false
+  tasks:
+    - name: Остановить все kubectl port-forward (если есть)
+      shell: |
+        pkill -f "kubectl.*port-forward" || true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+
+    - name: Удалить Argo CD Applications (если существуют)
+      shell: |
+        KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" delete application {{ item }} --ignore-not-found=true
+      args:
+        executable: /bin/bash
+      loop:
+        - minion-bank-application
+        - minion-bank-leverage
+        - minion-bank-macroprudentialpolicy
+        - minion-bank-decision
+      register: del_apps
+      changed_when: false
+      failed_when: false
+
+    - name: Удалить namespace minion-bank
+      shell: |
+        KUBECONFIG="{{ kubeconfig_path }}" kubectl delete ns minion-bank --ignore-not-found=true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+
+    - name: Удалить namespace Argo CD (опционально)
+      shell: |
+        KUBECONFIG="{{ kubeconfig_path }}" kubectl delete ns "{{ argocd_namespace }}" --ignore-not-found=true
+      args:
+        executable: /bin/bash
+      when: remove_argocd | bool
+      changed_when: false
+      failed_when: false
+
+    - name: Остановить и отключить автозапуск k3s
+      systemd:
+        name: k3s
+        state: stopped
+        enabled: false
+      register: k3s_stopped
+      failed_when: false
+
+    - name: Остановить инфраструктуру docker-compose
+      shell: |
+        set -e
+        cd "{{ workspace_dir }}/infrastructure"
+        if [ "{{ compose_purge_volumes | bool }}" = "True" ]; then
+          docker compose down -v
+        else
+          docker compose down
+        fi
+      args:
+        executable: /bin/bash
+      register: compose_down
+      failed_when: false
+      changed_when: compose_down.rc == 0
+
+    - name: Резюме остановки
+      debug:
+        msg:
+          - "Argo Apps удалены (если были)."
+          - "Namespace minion-bank удалён."
+          - "ArgoCD namespace удалён: {{ remove_argocd | bool }}"
+          - "k3s остановлен и отключён от автозапуска."
+          - "docker compose down{{ ' (с удалением volumes)' if compose_purge_volumes else '' }} выполнен."
+
+

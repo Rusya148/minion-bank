@@ -1,0 +1,135 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-application
+  namespace: {{ argocd_namespace }}
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/application.git
+      targetRevision: main
+      path: charts/application
+      helm:
+        parameters:
+          - name: image.repository
+            value: "{{ gitlab_host }}:5050/minion-bank/application"
+          - name: image.tag
+            value: "latest"
+          - name: secretsRef.name
+            value: "application-secrets"
+        valueFiles:
+          - $values/values/application.yaml
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-leverage
+  namespace: {{ argocd_namespace }}
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/leverage.git
+      targetRevision: main
+      path: charts/leverage
+      helm:
+        parameters:
+          - name: image.repository
+            value: "{{ gitlab_host }}:5050/minion-bank/leverage"
+          - name: image.tag
+            value: "latest"
+          - name: secretsRef.name
+            value: "leverage-secrets"
+        valueFiles:
+          - $values/values/leverage.yaml
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-macroprudentialpolicy
+  namespace: {{ argocd_namespace }}
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/macroprudentialpolicy.git
+      targetRevision: main
+      path: charts/macroprudentialpolicy
+      helm:
+        parameters:
+          - name: image.repository
+            value: "{{ gitlab_host }}:5050/minion-bank/macroprudentialpolicy"
+          - name: image.tag
+            value: "latest"
+          - name: secretsRef.name
+            value: "macroprudentialpolicy-secrets"
+        valueFiles:
+          - $values/values/macroprudentialpolicy.yaml
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-decision
+  namespace: {{ argocd_namespace }}
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/decision.git
+      targetRevision: main
+      path: charts/decision
+      helm:
+        parameters:
+          - name: image.repository
+            value: "{{ gitlab_host }}:5050/minion-bank/decision"
+          - name: image.tag
+            value: "latest"
+          - name: secretsRef.name
+            value: "decision-secrets"
+        valueFiles:
+          - $values/values/decision.yaml
+    - repoURL: http://{{ gitlab_host }}:8929/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values

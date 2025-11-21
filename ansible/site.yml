@@ -1,0 +1,22 @@
+---
+- hosts: all
+  become: true
+  become_flags: "-E"
+  vars_files:
+    - group_vars/all.yml
+  roles:
+    - { role: docker, tags: [docker] }
+    - { role: infra_compose, tags: [infra_compose] }
+    - { role: gitlab, tags: [gitlab] }
+    - { role: k3s, tags: [k3s] }
+    - { role: argocd, tags: [argocd] }
+    - { role: external_secrets, tags: [external_secrets] }
+    - { role: argocd_app, tags: [argocd_app] }
+    - { role: dev_permissions, tags: [dev_perms] }
+  tasks:
+    - name: Запуск сервисов как docker-контейнеров (выключено для режима только K8s)
+      import_role:
+        name: services
+      when: deploy_services_docker | default(false)
+
+

@@ -1,0 +1,136 @@
+---
+- name: Клонировать репозиторий application
+  git:
+    repo: "{{ repo_application }}"
+    dest: "{{ base_dir }}/application"
+    version: "main"
+    force: yes
+
+- name: Клонировать репозиторий leverage
+  git:
+    repo: "{{ repo_leverage }}"
+    dest: "{{ base_dir }}/leverage"
+    version: "main"
+    force: yes
+
+- name: Клонировать репозиторий macroprudentialpolicy
+  git:
+    repo: "{{ repo_macro }}"
+    dest: "{{ base_dir }}/macroprudentialpolicy"
+    version: "main"
+    force: yes
+
+- name: Клонировать репозиторий decision
+  git:
+    repo: "{{ repo_decision }}"
+    dest: "{{ base_dir }}/decision"
+    version: "main"
+    force: yes
+
+- name: Собрать образ application
+  community.docker.docker_image:
+    name: application
+    tag: latest
+    build:
+      path: "{{ base_dir }}/application"
+      pull: yes
+    source: build
+
+- name: Собрать образ leverage
+  community.docker.docker_image:
+    name: leverage
+    tag: latest
+    build:
+      path: "{{ base_dir }}/leverage"
+      pull: yes
+    source: build
+
+- name: Собрать образ macroprudentialpolicy
+  community.docker.docker_image:
+    name: macroprudentialpolicy
+    tag: latest
+    build:
+      path: "{{ base_dir }}/macroprudentialpolicy"
+      pull: yes
+    source: build
+
+- name: Собрать образ decision
+  community.docker.docker_image:
+    name: decision
+    tag: latest
+    build:
+      path: "{{ base_dir }}/decision"
+      pull: yes
+    source: build
+
+- name: Запустить контейнер application
+  community.docker.docker_container:
+    name: application
+    image: application:latest
+    restart_policy: unless-stopped
+    networks:
+      - name: "{{ compose_project_name }}_default"
+    env:
+      HTTP_PORT: "{{ application_port | string }}"
+      POSTGRES_DSN: "{{ dsn_application }}"
+      KAFKA_BROKERS: "{{ kafka_brokers }}"
+      KAFKA_CLIENT_ID: "application"
+      TOPIC_APPLICATIONS_CREATED: "applications.created"
+    published_ports:
+      - "{{ application_port }}:8080"
+
+- name: Запустить контейнер leverage
+  community.docker.docker_container:
+    name: leverage
+    image: leverage:latest
+    restart_policy: unless-stopped
+    networks:
+      - name: "{{ compose_project_name }}_default"
+    env:
+      HTTP_PORT: "{{ leverage_port | string }}"
+      POSTGRES_DSN: "{{ dsn_leverage }}"
+      KAFKA_BROKERS: "{{ kafka_brokers }}"
+      KAFKA_CLIENT_ID: "leverage"
+      KAFKA_GROUP_ID: "leverage-consumer"
+      TOPIC_APPLICATIONS_CREATED: "applications.created"
+      TOPIC_LEVERAGE_CALCULATED: "leverage.calculated"
+    published_ports:
+      - "{{ leverage_port }}:8080"
+
+- name: Запустить контейнер macroprudentialpolicy
+  community.docker.docker_container:
+    name: macroprudentialpolicy
+    image: macroprudentialpolicy:latest
+    restart_policy: unless-stopped
+    networks:
+      - name: "{{ compose_project_name }}_default"
+    env:
+      HTTP_PORT: "{{ macro_port | string }}"
+      POSTGRES_DSN: "{{ dsn_macro }}"
+      KAFKA_BROKERS: "{{ kafka_brokers }}"
+      KAFKA_CLIENT_ID: "macroprudentialpolicy"
+      KAFKA_GROUP_ID: "macro-consumer"
+      TOPIC_LEVERAGE_CALCULATED: "leverage.calculated"
+      TOPIC_POLICY_SELECTED: "macroprudential.policy.selected"
+    published_ports:
+      - "{{ macro_port }}:8080"
+
+- name: Запустить контейнер decision
+  community.docker.docker_container:
+    name: decision
+    image: decision:latest
+    restart_policy: unless-stopped
+    networks:
+      - name: "{{ compose_project_name }}_default"
+    env:
+      HTTP_PORT: "{{ decision_port | string }}"
+      POSTGRES_DSN: "{{ dsn_decision }}"
+      KAFKA_BROKERS: "{{ kafka_brokers }}"
+      KAFKA_CLIENT_ID: "decision"
+      KAFKA_GROUP_ID: "decision-consumer"
+      TOPIC_POLICY_SELECTED: "macroprudential.policy.selected"
+      TOPIC_DECISION_FINALIZED: "decision.finalized"
+    published_ports:
+      - "{{ decision_port }}:8080"
+
+

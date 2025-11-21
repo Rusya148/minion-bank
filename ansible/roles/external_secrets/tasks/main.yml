@@ -1,0 +1,209 @@
+---
+- name: Дождаться готовности API k8s перед установкой External Secrets
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get --raw=/readyz >/dev/null 2>&1
+  args:
+    executable: /bin/bash
+  register: eso_readyz
+  retries: 60
+  delay: 5
+  until: eso_readyz.rc == 0
+  changed_when: false
+
+- name: Создать namespace external-secrets
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get ns external-secrets || \
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl create ns external-secrets
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Очистить большую аннотацию last-applied у CRD External Secrets (если есть)
+  shell: |
+    set -e
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get crd clustersecretstores.external-secrets.io >/dev/null 2>&1 && \
+      KUBECONFIG="{{ kubeconfig_path }}" kubectl annotate crd clustersecretstores.external-secrets.io kubectl.kubernetes.io/last-applied-configuration- --overwrite || true
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get crd secretstores.external-secrets.io >/dev/null 2>&1 && \
+      KUBECONFIG="{{ kubeconfig_path }}" kubectl annotate crd secretstores.external-secrets.io kubectl.kubernetes.io/last-applied-configuration- --overwrite || true
+  args:
+    executable: /bin/bash
+  changed_when: false
+  ignore_errors: true
+
+- name: Установить CRDs External Secrets
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/external-secrets/external-secrets/main/deploy/crds/bundle.yaml
+  args:
+    executable: /bin/bash
+  register: eso_crds
+  retries: 10
+  delay: 6
+  until: eso_crds.rc == 0
+
+- name: Дождаться регистрации CRDs External Secrets (Established)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl wait --for=condition=Established --timeout=180s \
+      crd/clustersecretstores.external-secrets.io \
+      crd/secretstores.external-secrets.io \
+      crd/externalsecrets.external-secrets.io
+  args:
+    executable: /bin/bash
+  register: eso_crds_wait
+  retries: 3
+  delay: 5
+  until: eso_crds_wait.rc == 0
+  changed_when: false
+
+- name: Определить поддерживаемую версию API external-secrets (v1beta1/v1alpha1)
+  shell: |
+    set -e
+    name="$(KUBECONFIG="{{ kubeconfig_path }}" kubectl get crd clustersecretstores.external-secrets.io \
+      -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{"\n"}{end}' | head -n1)"
+    if [ -n "$name" ]; then
+      echo "$name"
+    else
+      # fallback: попробуем beta, затем alpha
+      echo v1beta1
+    fi
+  args:
+    executable: /bin/bash
+  register: eso_api_version_cmd
+  changed_when: false
+
+- name: Сохранить выбранную версию API external-secrets
+  set_fact:
+    eso_api_version: "{{ eso_api_version_cmd.stdout | trim }}"
+
+- name: Небольшая пауза для обновления кэширования discovery API
+  wait_for:
+    timeout: 3
+  changed_when: false
+
+- name: Установить Helm (если не установлен)
+  shell: |
+    set -e
+    if ! command -v helm >/dev/null 2>&1; then
+      curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+    fi
+  args:
+    executable: /bin/bash
+  register: helm_install
+  changed_when: helm_install.rc == 0
+  failed_when: helm_install.rc != 0 and (helm_install.stderr | default('')) is search('^$')
+
+- name: Добавить репозиторий Helm external-secrets
+  shell: |
+    helm repo add external-secrets https://charts.external-secrets.io --force-update
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Обновить репозитории Helm
+  shell: |
+    helm repo update
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Установить/обновить external-secrets chart
+  shell: |
+    # CRD уже установлены отдельно → просим Helm их не трогать
+    KUBECONFIG="{{ kubeconfig_path }}" helm upgrade --install external-secrets external-secrets/external-secrets -n external-secrets --create-namespace --wait --timeout 5m --skip-crds --set installCRDs=false
+  args:
+    executable: /bin/bash
+  register: eso_operator
+  retries: 5
+  delay: 10
+  until: eso_operator.rc == 0
+
+- name: Сгенерировать values для external-secrets (airgap)
+  template:
+    src: external-secrets-values.yaml.j2
+    dest: /tmp/external-secrets-values.yaml
+    mode: '0644'
+
+- name: Создать Secret с Vault токеном для ESO
+  shell: |
+    set -e
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n external-secrets create secret generic vault-token \
+      --from-literal=token="root" \
+      --dry-run=client -o yaml | \
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply -f -
+  args:
+    executable: /bin/bash
+  register: eso_vault_secret
+  changed_when: true
+
+- name: Применить ClusterSecretStore для Vault
+  template:
+    src: clustersecretstore.yaml.j2
+    dest: /tmp/clustersecretstore.yaml
+    mode: '0644'
+
+- name: Установить ClusterSecretStore
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply -f /tmp/clustersecretstore.yaml
+  args:
+    executable: /bin/bash
+  register: eso_css
+  retries: 10
+  delay: 3
+  until: eso_css.rc == 0
+
+- name: Убедиться что namespace minion-bank существует
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get ns minion-bank || \
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl create ns minion-bank
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Применить ExternalSecret для application
+  template:
+    src: externalsecret-app.yaml.j2
+    dest: /tmp/externalsecret-application.yaml
+    mode: '0644'
+
+- name: Установить ExternalSecret application
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply -f /tmp/externalsecret-application.yaml
+  args:
+    executable: /bin/bash
+
+- name: Применить ExternalSecret для leverage
+  template:
+    src: externalsecret-leverage.yaml.j2
+    dest: /tmp/externalsecret-leverage.yaml
+    mode: '0644'
+
+- name: Установить ExternalSecret leverage
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply -f /tmp/externalsecret-leverage.yaml
+  args:
+    executable: /bin/bash
+
+- name: Применить ExternalSecret для macroprudentialpolicy
+  template:
+    src: externalsecret-macro.yaml.j2
+    dest: /tmp/externalsecret-macro.yaml
+    mode: '0644'
+
+- name: Установить ExternalSecret macroprudentialpolicy
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply -f /tmp/externalsecret-macro.yaml
+  args:
+    executable: /bin/bash
+
+- name: Применить ExternalSecret для decision
+  template:
+    src: externalsecret-decision.yaml.j2
+    dest: /tmp/externalsecret-decision.yaml
+    mode: '0644'
+
+- name: Установить ExternalSecret decision
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply -f /tmp/externalsecret-decision.yaml
+  args:
+    executable: /bin/bash
+
+

@@ -1,0 +1,35 @@
+base_dir: /opt/minion-bank
+workspace_dir: /home/bubuntu/minion-bank
+
+repo_infrastructure: https://gitlab.com/minion-bank/infrastructure.git
+repo_application: https://gitlab.com/minion-bank/application.git
+repo_leverage: https://gitlab.com/minion-bank/leverage.git
+repo_macro: https://gitlab.com/minion-bank/macroprudentialpolicy.git
+repo_decision: https://gitlab.com/minion-bank/decision.git
+
+compose_project_name: infrastructure
+
+# Порты сервисов
+application_port: 8080
+leverage_port: 8082
+macro_port: 8083
+decision_port: 8084
+
+# DSN для контейнеров сервисов (подключение к Postgres из docker-compose)
+dsn_application: postgres://app:app@postgres:5432/application?sslmode=disable
+dsn_leverage: postgres://leverage:leverage@postgres:5432/leverage?sslmode=disable
+dsn_macro: postgres://macro:m@postgres:5432/macro?sslmode=disable
+dsn_decision: postgres://decision:d@postgres:5432/decision?sslmode=disable
+
+kafka_brokers: kafka:9092
+
+# Kubernetes / ArgoCD
+kubeconfig_path: /etc/rancher/k3s/k3s.yaml
+argocd_namespace: argocd
+# IP адрес хоста, доступный из pod-ов (для доступа к локальному GitLab из K8s)
+gitlab_host: "{{ ansible_default_ipv4.address }}"
+
+# Запуск сервисов как docker-контейнеров (false = только K8s через ArgoCD)
+deploy_services_docker: false
+
+

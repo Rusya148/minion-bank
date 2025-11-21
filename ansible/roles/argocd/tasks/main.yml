@@ -1,0 +1,131 @@
+---
+- name: Создать namespace под ArgoCD
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get ns "{{ argocd_namespace }}" || \
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl create ns "{{ argocd_namespace }}"
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Проверить готовность API k8s перед установкой ArgoCD
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get nodes
+  args:
+    executable: /bin/bash
+  register: argocd_k8s_ready
+  retries: 60
+  delay: 5
+  until: argocd_k8s_ready.rc == 0
+  changed_when: false
+
+- name: Дождаться готовности API /readyz
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get --raw=/readyz >/dev/null 2>&1
+  args:
+    executable: /bin/bash
+  register: argocd_api_readyz
+  retries: 60
+  delay: 5
+  until: argocd_api_readyz.rc == 0
+  changed_when: false
+
+- name: Проверить, установлен ли уже ArgoCD (deploy/argocd-server)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" get deploy argocd-server
+  args:
+    executable: /bin/bash
+  register: argocd_already_installed
+  changed_when: false
+  failed_when: false
+
+- name: Установить ArgoCD (официальный манифест)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl apply --validate=false -n "{{ argocd_namespace }}" -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+  args:
+    executable: /bin/bash
+  register: argocd_apply
+  retries: 30
+  delay: 10
+  until: argocd_apply.rc == 0
+  when: argocd_already_installed.rc != 0
+
+- name: Дождаться готовности argocd-server Service
+  shell: |
+    set -e
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" get svc argocd-server
+  register: argocd_svc
+  retries: 30
+  delay: 10
+  until: argocd_svc.rc == 0
+  changed_when: false
+
+
+- name: Включить режим server.insecure (HTTP) для Argo CD
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" patch configmap argocd-cmd-params-cm --type merge -p '{"data":{"server.insecure":"true"}}'
+  args:
+    executable: /bin/bash
+  register: argocd_insecure_patch
+  changed_when: true
+
+- name: Перезапустить argocd-server для применения параметров
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" rollout restart deploy/argocd-server
+  args:
+    executable: /bin/bash
+  register: argocd_server_restart
+  changed_when: true
+
+- name: Дождаться готовности API после рестарта (дополнительно)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl get --raw=/readyz >/dev/null 2>&1
+  args:
+    executable: /bin/bash
+  register: argocd_api_ready_after
+  retries: 120
+  delay: 5
+  until: argocd_api_ready_after.rc == 0
+  changed_when: false
+
+- name: Дождаться Available у argocd-server (увеличенный таймаут)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" wait --for=condition=Available deploy/argocd-server --timeout=600s
+  args:
+    executable: /bin/bash
+  register: argocd_server_available
+  retries: 120
+  delay: 5
+  until: argocd_server_available.rc == 0
+  changed_when: false
+
+- name: Проверить rollout status (не фейлить при временных перебоях)
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" rollout status deploy/argocd-server --timeout=600s
+  args:
+    executable: /bin/bash
+  register: argocd_server_rollout
+  changed_when: false
+  failed_when: false
+- name: Экспонировать Argo CD через NodePort 30080
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" patch svc argocd-server --type merge -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":80,"targetPort":8080,"nodePort":30080}]}}'
+  args:
+    executable: /bin/bash
+  register: argocd_nodeport_patch
+  changed_when: true
+  failed_when: false
+
+- name: Получить admin пароль Argo CD
+  shell: |
+    KUBECONFIG="{{ kubeconfig_path }}" kubectl -n "{{ argocd_namespace }}" get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d
+  args:
+    executable: /bin/bash
+  register: argocd_admin_password
+  changed_when: false
+
+- name: Сообщить URL и креды Argo CD
+  debug:
+    msg:
+      - "Argo CD UI: http://localhost:30080"
+      - "Login: admin"
+      - "Password: {{ argocd_admin_password.stdout | default('') }}"
