@@ -1,0 +1,18 @@
+lint:
+  stage: lint
+  image: golang:1.21
+  script:
+    - go vet ./...
+    - go fmt ./...
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH
+
+unittest:
+  stage: unittest
+  image: golang:1.21
+  script:
+    - go test ./... -race -count=1
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH
+
+

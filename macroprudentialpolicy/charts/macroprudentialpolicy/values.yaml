@@ -1,0 +1,35 @@
+image:
+  repository: registry.example.com/minion/macroprudentialpolicy
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  port: 8080
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+vault:
+  enabled: true
+  role: minion-bank
+  secretPath: kv/data/minion-bank/common
+
+postgres:
+  dsnSecretKey: "macro_dsn"
+
+readiness:
+  path: /readyz
+  initialDelaySeconds: 10
+  periodSeconds: 10
+
+liveness:
+  path: /healthz
+  initialDelaySeconds: 10
+  periodSeconds: 10
+
+

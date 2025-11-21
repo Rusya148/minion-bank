@@ -1,0 +1,121 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-application
+  namespace: argocd
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: https://gitlab.com/minion-bank/application.git
+      targetRevision: main
+      path: charts/application
+      helm:
+        parameters:
+          - name: secretsRef.name
+            value: "application-secrets"
+        valueFiles:
+          - $values/values/application.yaml
+    - repoURL: https://gitlab.com/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-leverage
+  namespace: argocd
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: https://gitlab.com/minion-bank/leverage.git
+      targetRevision: main
+      path: charts/leverage
+      helm:
+        parameters:
+          - name: secretsRef.name
+            value: "leverage-secrets"
+        valueFiles:
+          - $values/values/leverage.yaml
+    - repoURL: https://gitlab.com/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-macroprudentialpolicy
+  namespace: argocd
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: https://gitlab.com/minion-bank/macroprudentialpolicy.git
+      targetRevision: main
+      path: charts/macroprudentialpolicy
+      helm:
+        parameters:
+          - name: secretsRef.name
+            value: "macroprudentialpolicy-secrets"
+        valueFiles:
+          - $values/values/macroprudentialpolicy.yaml
+    - repoURL: https://gitlab.com/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: minion-bank-decision
+  namespace: argocd
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: minion-bank
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+  sources:
+    - repoURL: https://gitlab.com/minion-bank/decision.git
+      targetRevision: main
+      path: charts/decision
+      helm:
+        parameters:
+          - name: secretsRef.name
+            value: "decision-secrets"
+        valueFiles:
+          - $values/values/decision.yaml
+    - repoURL: https://gitlab.com/minion-bank/infrastructure.git
+      targetRevision: main
+      ref: values
+
+

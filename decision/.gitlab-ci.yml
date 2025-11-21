@@ -1,0 +1,15 @@
+stages: [lint, unittest, build, deploy]
+include:
+  - project: "minion-bank/infrastructure"
+    ref: main
+    file:
+      - "ci-templates/stages.yml"
+      - "ci-templates/go.yml"
+      - "ci-templates/docker.yml"
+      - "ci-templates/deploy.yml"
+variables:
+  DOCKER_TLS_CERTDIR: ""
+  SERVICE_NAME: "decision"
+  DOCKER_IMAGE: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+
+

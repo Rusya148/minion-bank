@@ -1,0 +1,13 @@
+image:
+  repository: registry.example.com/minion/leverage
+  tag: latest
+  pullPolicy: Always
+kafka:
+  brokers: "kafka.kafka.svc:9092"
+  clientId: "leverage"
+postgres:
+  dsnSecretKey: "leverage_dsn"
+service:
+  port: 8080
+
+

@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "decision.finalized",
+  "type": "object",
+  "properties": {
+    "application_id": { "type": "string", "format": "uuid" },
+    "result": { "type": "string", "enum": ["approve", "decline"] },
+    "reason": { "type": "string" }
+  },
+  "required": ["application_id", "result", "reason"]
+}
+
+

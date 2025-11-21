@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "macroprudential.policy.selected",
+  "type": "object",
+  "properties": {
+    "application_id": { "type": "string", "format": "uuid" },
+    "formula": { "type": "string" }
+  },
+  "required": ["application_id", "formula"]
+}
+
+

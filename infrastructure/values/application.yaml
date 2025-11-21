@@ -1,0 +1,19 @@
+image:
+  repository: registry.example.com/minion/application
+  tag: latest
+  pullPolicy: Always
+env:
+  HTTP_PORT: "8080"
+  TOPIC_APPLICATIONS_CREATED: "applications.created"
+kafka:
+  brokers: "kafka.kafka.svc:9092"
+  clientId: "application"
+postgres:
+  dsnSecretKey: "application_dsn"
+service:
+  port: 8080
+initConfigSecret:
+  name: ""
+  key: ""
+
+

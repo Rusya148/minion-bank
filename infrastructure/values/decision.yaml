@@ -1,0 +1,16 @@
+image:
+  repository: registry.example.com/minion/decision
+  tag: latest
+  pullPolicy: Always
+kafka:
+  brokers: "kafka.kafka.svc:9092"
+  clientId: "decision"
+postgres:
+  dsnSecretKey: "decision_dsn"
+env:
+  TOPIC_POLICY_SELECTED: "macroprudential.policy.selected"
+  TOPIC_DECISION_FINALIZED: "decision.finalized"
+service:
+  port: 8080
+
+

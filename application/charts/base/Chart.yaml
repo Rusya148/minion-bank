@@ -1,0 +1,7 @@
+apiVersion: v2
+name: base
+description: Base library chart for Minion Bank services
+type: library
+version: 0.1.0
+
+

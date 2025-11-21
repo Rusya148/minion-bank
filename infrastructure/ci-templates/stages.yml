@@ -1,0 +1,7 @@
+stages:
+  - lint
+  - unittest
+  - build
+  - deploy
+
+

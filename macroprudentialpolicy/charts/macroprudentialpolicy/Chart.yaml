@@ -1,0 +1,12 @@
+apiVersion: v2
+name: macroprudentialpolicy
+description: Minion Bank - macroprudential policy service
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: base
+    version: 0.1.0
+    repository: "file://../base"
+
+

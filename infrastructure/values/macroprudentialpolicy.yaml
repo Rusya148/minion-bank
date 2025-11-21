@@ -1,0 +1,16 @@
+image:
+  repository: registry.example.com/minion/macroprudentialpolicy
+  tag: latest
+  pullPolicy: Always
+kafka:
+  brokers: "kafka.kafka.svc:9092"
+  clientId: "macroprudentialpolicy"
+postgres:
+  dsnSecretKey: "macro_dsn"
+env:
+  TOPIC_LEVERAGE_CALCULATED: "leverage.calculated"
+  TOPIC_POLICY_SELECTED: "macroprudential.policy.selected"
+service:
+  port: 8080
+
+
